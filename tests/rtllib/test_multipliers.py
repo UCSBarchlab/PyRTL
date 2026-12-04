@@ -178,7 +178,7 @@ class TestWallace(unittest.TestCase):
             reducer=adders.dada_reducer,
             adder_func=adders.ripple_add,
         )
-        self.assertEqual(len(test_w), 20)
+        self.assertEqual(len(test_w), 21)
         outwire = pyrtl.Output(21, "test")
         outwire <<= test_w
 
@@ -188,6 +188,26 @@ class TestWallace(unittest.TestCase):
             for cycle in range(len(vals[0]))
         ]
         self.assertEqual(out_vals, true_result)
+
+    def test_fma_carry_bit(self):
+        for reducer in (adders.wallace_reducer, adders.dada_reducer):
+            with self.subTest(reducer=reducer.__name__):
+                pyrtl.reset_working_block()
+                a, b, c = pyrtl.Input(4, "a"), pyrtl.Input(4, "b"), pyrtl.Input(7, "c")
+                fma = pyrtl.Output(9, "fma")
+                dot = pyrtl.Output(9, "dot")
+                product = pyrtl.Output(8, "product")
+                fma <<= multipliers.fused_multiply_adder(a, b, c, reducer=reducer)
+                dot <<= multipliers.generalized_fma(
+                    [(a, b), (a, b)], [], reducer=reducer
+                )
+                product <<= multipliers.generalized_fma([(a, b)], [], reducer=reducer)
+
+                sim = pyrtl.Simulation()
+                sim.step({"a": 15, "b": 15, "c": 127})
+                for output, expected in ((fma, 352), (dot, 450), (product, 225)):
+                    with self.subTest(output=output.name):
+                        self.assertEqual(sim.inspect(output), expected)
 
     def test_gen_fma_1(self):
         wires, vals = utils.make_inputs_and_values(
