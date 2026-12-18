@@ -810,6 +810,17 @@ class _VerilogSanitizer(_NameSanitizer):
         )
 
 
+# Maps each ``add_reset`` option to ``(asynchronous, active_low)``.
+_RESET_OPTIONS = {
+    True: (False, False),
+    "asynchronous": (True, False),
+    "sync_active_high": (False, False),
+    "sync_active_low": (False, True),
+    "async_active_high": (True, False),
+    "async_active_low": (True, True),
+}
+
+
 class _VerilogOutput:
     def __init__(self, block: Block, add_reset: bool | str, module_name="toplevel"):
         block = working_block(block)
@@ -817,17 +828,23 @@ class _VerilogOutput:
         self.add_reset = add_reset
         self.module_name = module_name
 
-        if not isinstance(self.add_reset, bool) and self.add_reset != "asynchronous":
+        if self.add_reset is not False and self.add_reset not in _RESET_OPTIONS:
+            options = ", ".join(repr(option) for option in _RESET_OPTIONS)
             msg = (
                 f"Invalid add_reset option {self.add_reset}. Acceptable options are "
-                "False, True, and 'asynchronous'"
+                f"False, {options}"
             )
             raise PyrtlError(msg)
 
-        if self.add_reset and self.gate_graph.get_gate("rst") is not None:
+        self.async_reset, self.active_low_reset = _RESET_OPTIONS.get(
+            self.add_reset, (False, False)
+        )
+        self.reset_name = "rst_n" if self.active_low_reset else "rst"
+
+        if self.add_reset and self.gate_graph.get_gate(self.reset_name) is not None:
             msg = (
-                "Found a user-defined wire named 'rst'. Pass in 'add_reset=False' to "
-                "use your existing reset logic."
+                f"Found a user-defined wire named '{self.reset_name}'. Pass in "
+                "'add_reset=False' to use your existing reset logic."
             )
             raise PyrtlError(msg)
 
@@ -856,7 +873,7 @@ class _VerilogOutput:
             *[self._verilog_name(output.name) for output in self.outputs],
         ]
         if self.add_reset:
-            self.io_list.insert(1, "rst")
+            self.io_list.insert(1, self.reset_name)
         if any(io_name.startswith("tmp") for io_name in self.io_list):
             msg = 'input or output with name starting with "tmp" indicates unnamed IO'
             raise PyrtlError(msg)
@@ -1035,7 +1052,7 @@ class _VerilogOutput:
         # Declare Inputs and Outputs.
         print("    input clk;", file=file)
         if self.add_reset:
-            print("    input rst;", file=file)
+            print(f"    input {self.reset_name};", file=file)
 
         for input_gate in self.inputs:
             sanitized_name, comment = self._name_and_comment(input_gate.name)
@@ -1260,12 +1277,17 @@ class _VerilogOutput:
             return
 
         print("\n    // Register logic", file=file)
-        if self.add_reset == "asynchronous":
-            print("    always @(posedge clk or posedge rst) begin", file=file)
+        if self.async_reset:
+            reset_edge = "negedge" if self.active_low_reset else "posedge"
+            print(
+                f"    always @(posedge clk or {reset_edge} {self.reset_name}) begin",
+                file=file,
+            )
         else:
             print("    always @(posedge clk) begin", file=file)
         if self.add_reset:
-            print("        if (rst) begin", file=file)
+            reset_condition = "!rst_n" if self.active_low_reset else "rst"
+            print(f"        if ({reset_condition}) begin", file=file)
             for register in self._name_sorted(self.gate_graph.registers):
                 reset_value = register.reset_value
                 print(
@@ -1368,7 +1390,7 @@ class _VerilogOutput:
         # Declare all block inputs as reg.
         print("    reg clk;", file=dest_file)
         if self.add_reset:
-            print("    reg rst;", file=dest_file)
+            print(f"    reg {self.reset_name};", file=dest_file)
         if self.inputs:
             print("\n    // block Inputs", file=dest_file)
         for input_gate in self.inputs:
@@ -1415,7 +1437,9 @@ class _VerilogOutput:
         # Initialize clk, and all the registers and memories.
         print("        clk = 1'd0;", file=dest_file)
         if self.add_reset:
-            print("        rst = 1'd0;", file=dest_file)
+            # Hold reset inactive.
+            inactive = 1 if self.active_low_reset else 0
+            print(f"        {self.reset_name} = 1'd{inactive};", file=dest_file)
 
         def default_value() -> int:
             """Returns the Simulation's default value for Registers and MemBlocks."""
@@ -1508,7 +1532,8 @@ def output_to_verilog(
     """Output ``block`` to ``dest_file``, in Verilog format.
 
     The Verilog module will have a clock input named ``clk``. If ``add_reset`` is not
-    ``False``, there will also be a reset input named ``rst``.
+    ``False``, there will also be a reset input, named ``rst`` when the reset is active
+    high, or ``rst_n`` when the reset is active low.
 
     When possible, wires keep their names in the Verilog output. Wire names that do not
     satisfy Verilog's naming requirements, and wires that conflict with Verilog
@@ -1555,11 +1580,20 @@ def output_to_verilog(
 
     :param dest_file: Open file where the Verilog output will be written. Defaults to
         stdout.
-    :param add_reset: If reset logic should be added. Allowable options are: ``False``
-        (meaning no reset logic is added), ``True`` (default, for adding synchronous
-        reset logic), and ``'asynchronous'`` (for adding asynchronous reset logic). The
-        reset input will be named ``rst``, and when ``rst`` is high, registers will be
-        reset to their :attr:`~.Register.reset_value`.
+    :param add_reset: If reset logic should be added, and which kind. While reset is
+        active, registers will be reset to their :attr:`~.Register.reset_value`.
+        Allowable options are:
+
+        - ``False``: No reset logic is added.
+        - ``"sync_active_high"`` or ``True`` (default): Synchronous reset, active when
+          the ``rst`` input is high.
+        - ``"sync_active_low"``: Synchronous reset, active when the ``rst_n`` input is
+          low.
+        - ``"async_active_high"`` or ``"asynchronous"``: Asynchronous reset, active when
+          the ``rst`` input is high.
+        - ``"async_active_low"``: Asynchronous reset, active when the ``rst_n`` input is
+          low.
+
     :param initialize_registers: Initialize Verilog registers to their
         :attr:`~.Register.reset_value`. When this argument is ``True``, this
         :class:`Register`::
@@ -1593,9 +1627,11 @@ def output_verilog_testbench(
     """Output a Verilog testbench that supplies a Verilog module under test with
     :class:`.Input` values from a :class:`.SimulationTrace`.
 
-    If ``add_reset`` is ``True``, ``output_verilog_testbench`` assumes the Verilog
-    module under test has an input named ``rst``. But the testbench actually holds
-    ``rst`` low, because all initialization is done in an ``initial`` block.
+    If ``add_reset`` is not ``False``, ``output_verilog_testbench`` assumes the Verilog
+    module under test has a reset input, named ``rst`` when the reset is active high, or
+    ``rst_n`` when the reset is active low. But the testbench actually holds reset
+    inactive (``rst`` low, or ``rst_n`` high), because all initialization is done in an
+    ``initial`` block.
 
     ``output_verilog_testbench`` *only* generates the Verilog testbench. The Verilog
     module under test must be generated separately, by calling
@@ -1707,10 +1743,9 @@ def output_verilog_testbench(
 
         will print the current simulation time and the value of ``out`` every cycle.
 
-    :param add_reset: If reset logic should be added. Allowable options are: ``False``
-        (meaning no reset logic is added), ``True`` (default, for adding synchronous
-        reset logic), and ``'asynchronous'`` (for adding asynchronous reset logic). Must
-        match :func:`output_to_verilog`'s ``add_reset`` parameter.
+    :param add_reset: If reset logic should be added, and which kind. Must match
+        :func:`output_to_verilog`'s ``add_reset`` parameter, which describes the
+        allowable options.
     :param block: Block containing design to test. Defaults to the :ref:`working_block`.
     :param module_name: Name of the Verilog module. Must match
         :func:`output_to_verilog`'s ``module_name`` parameter.
