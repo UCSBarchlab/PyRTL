@@ -1051,6 +1051,70 @@ endmodule
 """
 
 
+verilog_output_counter_sync_active_low_reset = """\
+// Generated automatically via PyRTL
+// As one initial test of synthesis, map to FPGA with:
+//   yosys -p "synth_xilinx -top toplevel" thisfile.v
+
+module toplevel(clk, rst_n, o);
+    input clk;
+    input rst_n;
+    output[3:0] o;
+
+    // Registers
+    reg[3:0] tmp0;
+
+    // Temporaries
+    wire[4:0] tmp1;
+
+    // Combinational logic
+    assign o = tmp0;
+    assign tmp1 = (tmp0 + 4'd1);
+
+    // Register logic
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            tmp0 <= 4'd2;
+        end else begin
+            tmp0 <= (tmp1[3:0]);
+        end
+    end
+endmodule
+"""
+
+
+verilog_output_counter_async_active_low_reset = """\
+// Generated automatically via PyRTL
+// As one initial test of synthesis, map to FPGA with:
+//   yosys -p "synth_xilinx -top toplevel" thisfile.v
+
+module toplevel(clk, rst_n, o);
+    input clk;
+    input rst_n;
+    output[3:0] o;
+
+    // Registers
+    reg[3:0] tmp0;
+
+    // Temporaries
+    wire[4:0] tmp1;
+
+    // Combinational logic
+    assign o = tmp0;
+    assign tmp1 = (tmp0 + 4'd1);
+
+    // Register logic
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            tmp0 <= 4'd2;
+        end else begin
+            tmp0 <= (tmp1[3:0]);
+        end
+    end
+endmodule
+"""
+
+
 verilog_output_counter_no_reset = """\
 // Generated automatically via PyRTL
 // As one initial test of synthesis, map to FPGA with:
@@ -1241,6 +1305,22 @@ class TestVerilogOutput(unittest.TestCase):
     def test_textual_consistency_with_async_reset(self):
         self.check_counter_text("asynchronous", verilog_output_counter_async_reset)
 
+    def test_textual_consistency_with_sync_active_high_reset(self):
+        self.check_counter_text("sync_active_high", verilog_output_counter_sync_reset)
+
+    def test_textual_consistency_with_async_active_high_reset(self):
+        self.check_counter_text("async_active_high", verilog_output_counter_async_reset)
+
+    def test_textual_consistency_with_sync_active_low_reset(self):
+        self.check_counter_text(
+            "sync_active_low", verilog_output_counter_sync_active_low_reset
+        )
+
+    def test_textual_consistency_with_async_active_low_reset(self):
+        self.check_counter_text(
+            "async_active_low", verilog_output_counter_async_active_low_reset
+        )
+
     def test_textual_consistency_with_no_reset(self):
         self.check_counter_text(False, verilog_output_counter_no_reset)
 
@@ -1256,6 +1336,16 @@ class TestVerilogOutput(unittest.TestCase):
             pyrtl.PyrtlError, "Found a user-defined wire named 'rst'."
         ):
             pyrtl.output_to_verilog(buffer)
+
+    def test_existing_active_low_reset_wire(self):
+        _rst_n = pyrtl.Input(bitwidth=1, name="rst_n")
+        with self.assertRaisesRegex(
+            pyrtl.PyrtlError, "Found a user-defined wire named 'rst_n'."
+        ):
+            pyrtl.output_to_verilog(io.StringIO(), add_reset="async_active_low")
+
+        # ``rst_n`` does not conflict with an active high reset.
+        pyrtl.output_to_verilog(io.StringIO(), add_reset="async_active_high")
 
     def test_existing_reset_wire_without_add_reset(self):
         buffer = io.StringIO()
@@ -1648,6 +1738,19 @@ class TestOutputTestbench(unittest.TestCase):
         with io.StringIO() as tbfile:
             pyrtl.output_verilog_testbench(tbfile, sim_trace, add_reset=False)
             self.assertEqual(tbfile.getvalue(), verilog_testbench_no_reset)
+
+    def test_verilog_testbench_active_low_reset(self):
+        sim_trace = self.create_design()
+        # The testbench should hold ``rst_n`` high, so reset is never active.
+        expected = (
+            verilog_testbench.replace(".rst(rst)", ".rst_n(rst_n)")
+            .replace("reg rst;", "reg rst_n;")
+            .replace("rst = 1'd0;", "rst_n = 1'd1;")
+        )
+        for add_reset in ["sync_active_low", "async_active_low"]:
+            with io.StringIO() as tbfile:
+                pyrtl.output_verilog_testbench(tbfile, sim_trace, add_reset=add_reset)
+                self.assertEqual(tbfile.getvalue(), expected)
 
     def test_error_verilog_testbench_invalid_add_reset(self):
         tbfile = io.StringIO()
