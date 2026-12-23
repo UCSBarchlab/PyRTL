@@ -1082,7 +1082,7 @@ def _get_useful_callpoint_name():
             modname = inspect.getmodule(frame[0]).__name__
             if not modname.startswith("pyrtl."):
                 full_filename = frame[0].f_code.co_filename
-                filename = full_filename.split("/")[-1].rstrip(".py")
+                filename = full_filename.split("/")[-1].removesuffix(".py")
                 lineno = frame[0].f_lineno
                 loc = (filename, lineno)
                 break

@@ -1,5 +1,9 @@
 import doctest
+import importlib.util
 import io
+import pathlib
+import sys
+import tempfile
 import unittest
 
 import pyrtl
@@ -803,6 +807,44 @@ class TestNameSanitizer(unittest.TestCase):
         sanitized_bang = sanitizer.make_valid_string("foo!bar")
         self.assertEqual(sanitized_bang, "sanitized2")
         self.assertEqual(sanitizer["foo!bar"], "sanitized2")
+
+
+class TestUsefulCallpointName(unittest.TestCase):
+    def setUp(self):
+        pyrtl.reset_working_block()
+        pyrtl.set_debug_mode()
+
+    def tearDown(self):
+        pyrtl.set_debug_mode(False)
+
+    def callpoint_from_file(self, file_name):
+        """Return the callpoint name seen by code that lives in ``file_name``."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / file_name
+            path.write_text(
+                "import pyrtl\n\n\ndef callpoint():\n"
+                "    return pyrtl.core._get_useful_callpoint_name()\n"
+            )
+            spec = importlib.util.spec_from_file_location("callpoint_module", path)
+            module = importlib.util.module_from_spec(spec)
+            # inspect.getmodule() only finds modules that are in sys.modules.
+            sys.modules["callpoint_module"] = module
+            try:
+                spec.loader.exec_module(module)
+                return module.callpoint()
+            finally:
+                del sys.modules["callpoint_module"]
+
+    def test_file_name_ending_in_extension_characters(self):
+        # str.rstrip(".py") strips a set of characters, not the ".py" suffix, so
+        # "copy.py" used to become "co" and "happy.py" used to become "ha".
+        for file_name, expected in [("copy.py", "copy"), ("happy.py", "happy")]:
+            filename, _lineno = self.callpoint_from_file(file_name)
+            self.assertEqual(filename, expected)
+
+    def test_plain_file_name(self):
+        filename, _lineno = self.callpoint_from_file("design.py")
+        self.assertEqual(filename, "design")
 
 
 if __name__ == "__main__":
