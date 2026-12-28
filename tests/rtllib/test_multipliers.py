@@ -204,10 +204,14 @@ class TestWallace(unittest.TestCase):
                 product <<= multipliers.generalized_fma([(a, b)], [], reducer=reducer)
 
                 sim = pyrtl.Simulation()
-                sim.step({"a": 15, "b": 15, "c": 127})
-                for output, expected in ((fma, 352), (dot, 450), (product, 225)):
-                    with self.subTest(output=output.name):
-                        self.assertEqual(sim.inspect(output), expected)
+                a_max = 2**a.bitwidth - 1
+                b_max = 2**b.bitwidth - 1
+                c_max = 2**c.bitwidth - 1
+                sim.step({"a": a_max, "b": b_max, "c": c_max})
+
+                self.assertEqual(sim.inspect("fma"), a_max * b_max + c_max)
+                self.assertEqual(sim.inspect("dot"), a_max * b_max + a_max * b_max)
+                self.assertEqual(sim.inspect("product"), a_max * b_max)
 
     def test_gen_fma_1(self):
         wires, vals = utils.make_inputs_and_values(
