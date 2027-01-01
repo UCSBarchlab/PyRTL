@@ -28,7 +28,7 @@ def barrel_shifter(
     bit_in: WireVectorLike,
     direction: WireVectorLike,
     shift_dist: WireVector,
-    wrap_around=0,
+    wrap_around: bool = False,
 ) -> WireVector:
     """Create a barrel shifter.
 
@@ -61,14 +61,13 @@ def barrel_shifter(
         :class:`Direction` to improve code readability (``direction=Direction.RIGHT``
         instead of ``direction=0``).
     :param shift_dist: :class:`.WireVector` representing the amount to shift.
-    :param wrap_around: ****currently not implemented****
+    :param wrap_around: If True, rotate bits shifted out of one end back into the
+        other end. The rotation distance is taken modulo the input width and
+        ``bit_in`` is ignored.
 
     :return: The shifted :class:`.WireVector`.
     """
     from pyrtl import concat, select  # just for readability
-
-    if wrap_around != 0:
-        raise NotImplementedError
 
     # Implement with logN stages pyrtl.muxing between shifted and un-shifted values
     final_width = len(bits_to_shift)
@@ -77,7 +76,18 @@ def barrel_shifter(
 
     for i in range(len(shift_dist)):
         shift_amt = pow(2, i)  # stages shift 1,2,4,8,...
-        if shift_amt < final_width:
+        if wrap_around:
+            # Each stage rotates by a constant, so no hardware divider is needed.
+            shift_amt %= final_width
+            if shift_amt == 0:
+                break
+            rotated = select(
+                direction,
+                concat(val[:-shift_amt], val[-shift_amt:]),
+                concat(val[:shift_amt], val[shift_amt:]),
+            )
+            val = select(shift_dist[i], rotated, val)
+        elif shift_amt < final_width:
             newval = select(
                 direction,
                 concat(val[:-shift_amt], append_val),  # shift left
