@@ -71,5 +71,35 @@ class TestBarrel(unittest.TestCase):
             )
 
 
+class TestBarrelRotate(unittest.TestCase):
+    def test_wrap_around(self):
+        # Include shifts greater than the width and widths that are not powers of two.
+        for width in (1, 3, 4, 5):
+            pyrtl.reset_working_block()
+            data = pyrtl.Input(width, "data")
+            distance = pyrtl.Input(4, "distance")
+            direction = pyrtl.Input(1, "direction")
+            result = pyrtl.Output(name="result")
+            result <<= barrel_shifter(
+                data,
+                bit_in=1,
+                direction=direction,
+                shift_dist=distance,
+                wrap_around=True,
+            )
+            self.assertEqual(len(result), width)
+            sim = pyrtl.Simulation(tracer=None)
+            mask = (1 << width) - 1
+            for value in range(1 << width):
+                for amount in range(16):
+                    for way in Direction:
+                        sim.step({data: value, distance: amount, direction: way})
+                        left = (amount if way == Direction.LEFT else -amount) % width
+                        expected = ((value << left) | (value >> (width - left))) & mask
+                        self.assertEqual(
+                            sim.inspect(result), expected, (width, value, amount, way)
+                        )
+
+
 if __name__ == "__main__":
     unittest.main()
