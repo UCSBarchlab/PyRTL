@@ -1625,6 +1625,98 @@ class NoTracerBase(unittest.TestCase):
         self.assertEqual(expected_c, actual_c)
 
 
+class RestartBase(unittest.TestCase):
+    """Test restart() returning a simulator to its initial state (issue #514)."""
+
+    def setUp(self):
+        pyrtl.reset_working_block()
+        self.counter = pyrtl.Register(name="counter", bitwidth=4, reset_value=3)
+        self.counter.next <<= self.counter + 1
+        self.out = pyrtl.Output(name="out", bitwidth=4)
+        self.out <<= self.counter
+        self.mem = pyrtl.MemBlock(bitwidth=8, addrwidth=2, name="mem")
+        self.other_mem = pyrtl.MemBlock(bitwidth=8, addrwidth=2, name="other_mem")
+        self.raddr = pyrtl.Input(name="raddr", bitwidth=2)
+        self.rout = pyrtl.Output(name="rout", bitwidth=8)
+        self.rout <<= self.mem[self.raddr]
+        self.other_rout = pyrtl.Output(name="other_rout", bitwidth=8)
+        self.other_rout <<= self.other_mem[self.raddr]
+        self.waddr = pyrtl.Input(name="waddr", bitwidth=2)
+        self.wdata = pyrtl.Input(name="wdata", bitwidth=8)
+        self.wen = pyrtl.Input(name="wen", bitwidth=1)
+        self.mem[self.waddr] <<= pyrtl.MemBlock.EnabledWrite(self.wdata, self.wen)
+        self.other_mem[self.waddr] <<= pyrtl.MemBlock.EnabledWrite(
+            self.wdata, self.wen
+        )
+
+    def step(self, sim, raddr=0, waddr=0, wdata=0, wen=0):
+        sim.step({"raddr": raddr, "waddr": waddr, "wdata": wdata, "wen": wen})
+
+    def test_restart_restores_initial_state_and_clears_trace(self):
+        sim = self.sim(
+            register_value_map={self.counter: 5},
+            memory_value_map={self.mem: {0: 42}},
+        )
+        self.step(sim, waddr=1, wdata=99, wen=1)
+        self.step(sim, raddr=1)
+        self.assertEqual(sim.inspect("out"), 6)
+        self.assertEqual(sim.inspect("rout"), 99)
+        self.assertEqual(len(sim.tracer), 2)
+
+        sim.restart()
+        self.assertEqual(len(sim.tracer), 0)
+        self.step(sim, raddr=0)
+        self.assertEqual(sim.inspect("out"), 5)
+        self.assertEqual(sim.inspect("rout"), 42)
+        # The write to mem[1] before restart() is gone.
+        self.step(sim, raddr=1)
+        self.assertEqual(sim.inspect("rout"), 0)
+
+    def test_restart_with_new_values(self):
+        sim = self.sim()
+        self.step(sim, waddr=1, wdata=99, wen=1)
+
+        sim.restart(
+            register_value_map={self.counter: 9},
+            memory_value_map={self.mem: {2: 77}},
+        )
+        self.step(sim, raddr=2)
+        self.assertEqual(sim.inspect("out"), 9)
+        self.assertEqual(sim.inspect("rout"), 77)
+        # other_mem was not listed, so its contents are preserved.
+        self.assertEqual(sim.inspect("other_rout"), 0)
+        self.step(sim, raddr=1)
+        self.assertEqual(sim.inspect("other_rout"), 99)
+        self.assertEqual(sim.inspect("rout"), 0)
+
+        # The restarted state is the new initial state.
+        sim.restart()
+        self.step(sim, raddr=2)
+        self.assertEqual(sim.inspect("out"), 9)
+        self.assertEqual(sim.inspect("rout"), 77)
+
+    def test_restart_empty_maps(self):
+        sim = self.sim(
+            register_value_map={self.counter: 5},
+            memory_value_map={self.mem: {0: 42}},
+        )
+        self.step(sim)
+        # An empty register map resets registers to reset_value/default, and an
+        # empty memory image clears that memory.
+        sim.restart(register_value_map={}, memory_value_map={self.mem: {}})
+        self.step(sim, raddr=0)
+        self.assertEqual(sim.inspect("out"), 3)
+        self.assertEqual(sim.inspect("rout"), 0)
+
+    def test_restart_romblock_rejected(self):
+        rom = pyrtl.RomBlock(bitwidth=8, addrwidth=2, romdata=[1, 2, 3, 4])
+        rom_out = pyrtl.Output(name="rom_out", bitwidth=8)
+        rom_out <<= rom[self.raddr]
+        sim = self.sim()
+        with self.assertRaises(pyrtl.PyrtlError):
+            sim.restart(memory_value_map={rom: {0: 1}})
+
+
 def make_unittests():
     """Generates separate unittests for each of the simulators."""
     g = globals()
