@@ -138,6 +138,11 @@ class CompiledSimulation:
         self.default_value = default_value
         self._register_value_map = {}  # Updated below
         self._memory_value_map = memory_value_map
+        # Remember the initial state so restart() can return to it.
+        self._initial_register_value_map = dict(register_value_map)
+        self._initial_memory_value_map = {
+            mem: dict(mem_map) for mem, mem_map in memory_value_map.items()
+        }
         self._uid_counter = 0
         self.var_names = {}  # Map from WireVectors and MemBlocks to C variable names.
 
@@ -151,6 +156,88 @@ class CompiledSimulation:
             default_value, register_value_map, memory_value_map
         )
 
+        self._create_dll()
+        self._initialize_mems()
+
+    def restart(
+        self,
+        register_value_map: dict[Register, int] | None = None,
+        memory_value_map: dict[MemBlock, dict[int, int]] | None = None,
+    ):
+        """Restart the simulation from its initial state, clearing the trace.
+
+        See :meth:`pyrtl.Simulation.restart` for the exact semantics;
+        ``CompiledSimulation`` behaves identically. Restarting with no arguments
+        reuses the compiled simulation. Restarting with new initial values
+        recompiles it, because those values are baked into the generated code.
+        """
+        if register_value_map is None and memory_value_map is None:
+            self._initialize_regs()
+            self._initialize_mems()
+            self.tracer._clear()
+            self.tracer._set_initial_values(
+                self.default_value,
+                self._initial_register_value_map,
+                self._initial_memory_value_map,
+            )
+            return
+
+        if memory_value_map is not None:
+            for mem in memory_value_map:
+                if isinstance(mem, RomBlock):
+                    msg = "RomBlock in memory_value_map"
+                    raise PyrtlError(msg)
+                if mem not in {
+                    net.op_param[1]
+                    for net in self.block.logic_subset("m@")
+                    if not isinstance(net.op_param[1], RomBlock)
+                }:
+                    msg = "unrecognized MemBlock in memory_value_map"
+                    raise PyrtlError(msg)
+
+        effective_register_value_map = (
+            self._initial_register_value_map
+            if register_value_map is None
+            else register_value_map
+        )
+        if memory_value_map is None:
+            effective_memory_value_map = self._initial_memory_value_map
+        else:
+            # Memories not listed keep their contents. Capture them (nonzero
+            # entries; unlisted addresses read as 0) before recompiling.
+            effective_memory_value_map = {}
+            for mem_net in self.block.logic_subset("m@"):
+                mem = mem_net.op_param[1]
+                if isinstance(mem, RomBlock):
+                    continue
+                if mem in memory_value_map:
+                    effective_memory_value_map[mem] = dict(memory_value_map[mem])
+                else:
+                    effective_memory_value_map[mem] = {
+                        addr: value
+                        for addr, value in self.inspect_mem(mem).items()
+                        if value != 0
+                    }
+
+        self._initial_register_value_map = dict(effective_register_value_map)
+        self._initial_memory_value_map = {
+            mem: dict(mem_map) for mem, mem_map in effective_memory_value_map.items()
+        }
+        self._register_value_map = {}
+        for reg in self.block.wirevector_subset(Register):
+            reset_value = effective_register_value_map.get(reg, reg.reset_value)
+            if reset_value is None:
+                reset_value = self.default_value
+            self._register_value_map[reg] = reset_value
+        self._memory_value_map = effective_memory_value_map
+
+        self.tracer._clear()
+        self.tracer._set_initial_values(
+            self.default_value,
+            effective_register_value_map,
+            effective_memory_value_map,
+        )
+        self._close_dll()
         self._create_dll()
         self._initialize_mems()
 
@@ -393,6 +480,8 @@ class CompiledSimulation:
         self._sim_run_all.restype = None  # argtypes set on use
         self._initialize_mems = self._dll.initialize_mems
         self._initialize_mems.restype = None
+        self._initialize_regs = self._dll.initialize_regs
+        self._initialize_regs.restype = None
         self._mem_lookup = self._dll.lookup
         self._mem_lookup.restype = ctypes.POINTER(ctypes.c_uint64)
 
@@ -1154,6 +1243,20 @@ class CompiledSimulation:
         self._declare_roms(write, romblocks)
         self._declare_mems(write, memblocks)
 
+        # Declare Registers at file scope, so `initialize_regs` can restore their
+        # initial values when the simulator is restarted.
+        registers = list(self.block.wirevector_subset(Register))
+        for w in registers:
+            self._declare_wirevector(write, w)
+        write("EXPORT")
+        write("void initialize_regs() {")
+        for reg in registers:
+            reset_value = self._register_value_map[reg]
+            for limb in range(self._limbs(reg)):
+                limb_value = (reset_value >> (64 * limb)) & ((1 << 64) - 1)
+                write(f"{self._limb_name(reg, limb)} = {hex(limb_value)};")
+        write("}")
+
         # Define `sim_run_step`, which simulates one cycle. `step_inputs` and
         # `step_outputs` are arrays of the step's input and output values, respectively.
         write(
@@ -1162,9 +1265,10 @@ class CompiledSimulation:
         )
         write("uint64_t tmp, carry, tmphi, tmplo;")  # temporary variables
 
-        # Declare all WireVectors.
+        # Declare all non-Register WireVectors. Registers were declared above.
         for w in self.block.wirevector_set:
-            self._declare_wirevector(write, w)
+            if not isinstance(w, Register):
+                self._declare_wirevector(write, w)
 
         # Initialize Input WireVectors from `step_inputs`.
         #
@@ -1286,8 +1390,8 @@ class CompiledSimulation:
         write(f"output_index += {self._outputs_array_length};")
         write("}}")
 
-    def __del__(self):
-        """Handle removal of the DLL when the simulator is deleted."""
+    def _close_dll(self):
+        """Unload the DLL and remove its temporary directory, if present."""
         # TODO: Should this free the memory allocated by `create_hash_map` and `insert`?
         if self._dll is not None:
             handle = self._dll._handle
@@ -1299,3 +1403,7 @@ class CompiledSimulation:
         if self._dir is not None:
             shutil.rmtree(self._dir)
             self._dir = None
+
+    def __del__(self):
+        """Handle removal of the DLL when the simulator is deleted."""
+        self._close_dll()

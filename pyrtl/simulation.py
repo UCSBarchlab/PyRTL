@@ -178,7 +178,106 @@ class Simulation:
         if tracer is True:
             tracer = SimulationTrace()
         self.tracer = tracer
+        # Remember the initial state so restart() can return to it. Copy the maps
+        # so later mutation of the caller's dicts does not change the initial state.
+        self._initial_register_value_map = dict(register_value_map or {})
+        self._initial_memory_value_map = {
+            mem: dict(mem_map) for mem, mem_map in (memory_value_map or {}).items()
+        }
         self._initialize(register_value_map, memory_value_map)
+
+    def restart(
+        self,
+        register_value_map: dict[Register, int] | None = None,
+        memory_value_map: dict[MemBlock, dict[int, int]] | None = None,
+    ):
+        """Restart the simulation from its initial state, clearing the trace.
+
+        With no arguments, ``restart()`` returns the simulator to the state it had
+        immediately after construction, as if it had been reconstructed with the
+        same constructor arguments. This is a restart of the simulator, not a
+        simulation of a hardware reset: no cycle is simulated, and the
+        :attr:`tracer` is cleared.
+
+        The two arguments are independent. When ``register_value_map`` is given,
+        every :class:`Register` is reset to its value in the map if listed,
+        otherwise to its ``reset_value``, otherwise to ``default_value``. When
+        ``memory_value_map`` is given, each listed :class:`MemBlock` is set to
+        exactly the given ``{address: value}`` image (unlisted addresses read as
+        ``default_value``), and unlisted :class:`MemBlocks<MemBlock>` are left
+        untouched. A category whose argument is ``None`` is restored to its
+        initial state.
+
+        State established by ``restart()`` becomes the new initial state, so a
+        later argument-free ``restart()`` returns to it.
+
+        :param register_value_map: Initial values for :class:`Registers<Register>`,
+            as in :meth:`__init__`.
+        :param memory_value_map: Initial values for :class:`MemBlocks<MemBlock>`,
+            as in :meth:`__init__`.
+        """
+        if memory_value_map is not None and any(
+            isinstance(mem, RomBlock) for mem in memory_value_map
+        ):
+            msg = "error, one or more of the memories in the map is a RomBlock"
+            raise PyrtlError(msg)
+
+        # Memories not listed in a provided memory_value_map keep their contents.
+        preserved_memvalue = {}
+        if memory_value_map is not None:
+            listed_ids = set()
+            for mem in memory_value_map:
+                if isinstance(self.block, PostSynthBlock):
+                    mem = self.block.mem_map[mem]
+                listed_ids.add(mem.id)
+            preserved_memvalue = {
+                memid: dict(contents)
+                for memid, contents in self.memvalue.items()
+                if memid not in listed_ids
+            }
+
+        effective_register_value_map = (
+            self._initial_register_value_map
+            if register_value_map is None
+            else register_value_map
+        )
+        effective_memory_value_map = (
+            self._initial_memory_value_map
+            if memory_value_map is None
+            else memory_value_map
+        )
+
+        self.value = {}
+        self.regvalue = {}
+        self.memvalue = {}
+        if self.tracer is not None:
+            self.tracer._clear()
+        self._initialize(effective_register_value_map, effective_memory_value_map)
+        self.memvalue.update(preserved_memvalue)
+
+        # The restarted state is the new initial state.
+        self._initial_register_value_map = dict(effective_register_value_map)
+        if memory_value_map is None:
+            self._initial_memory_value_map = {
+                mem: dict(mem_map)
+                for mem, mem_map in effective_memory_value_map.items()
+            }
+        else:
+            # Capture every memory's contents, including preserved ones, keyed by
+            # the MemBlocks in the block so a later restart() can restore them.
+            self._initial_memory_value_map = {}
+            # _initialize keys memory_value_map by pre-synthesis MemBlock, so
+            # invert PostSynthBlock.mem_map when capturing post-synthesis memories.
+            pre_synth_mem = {}
+            if isinstance(self.block, PostSynthBlock):
+                pre_synth_mem = {v: k for k, v in self.block.mem_map.items()}
+            for mem_net in self.block.logic_subset("m@"):
+                mem = mem_net.op_param[1]
+                if not isinstance(mem, RomBlock):
+                    key = pre_synth_mem.get(mem, mem)
+                    self._initial_memory_value_map[key] = dict(
+                        self.memvalue.get(mem.id, {})
+                    )
 
     def _initialize(self, register_value_map=None, memory_value_map=None):
         """Sets the wire, register, and memory values to default or as specified.
@@ -764,16 +863,76 @@ class FastSimulation:
         self.mems = {}
         self.regs = {}
         self.internal_names = _PythonSanitizer("_fastsim_tmp_")
+        # Remember the initial state so restart() can return to it.
+        self._initial_register_value_map = dict(register_value_map)
+        self._initial_memory_value_map = {
+            mem: dict(mem_map) for mem, mem_map in memory_value_map.items()
+        }
         self._initialize(register_value_map, memory_value_map)
 
-    def _initialize(self, register_value_map=None, memory_value_map=None):
-        if memory_value_map is None:
-            memory_value_map = {}
-        if register_value_map is None:
-            register_value_map = {}
-        for wire in self.block.wirevector_set:
-            self.internal_names.make_valid_string(wire.name)
+    def restart(
+        self,
+        register_value_map: dict[Register, int] | None = None,
+        memory_value_map: dict[MemBlock, dict[int, int]] | None = None,
+    ):
+        """Restart the simulation from its initial state, clearing the trace.
 
+        See :meth:`Simulation.restart` for the exact semantics; ``FastSimulation``
+        behaves identically, without regenerating its simulation code.
+        """
+        if memory_value_map is not None and any(
+            isinstance(mem, RomBlock) for mem in memory_value_map
+        ):
+            msg = "error, one or more of the memories in the map is a RomBlock"
+            raise PyrtlError(msg)
+
+        # Memories not listed in a provided memory_value_map keep their contents.
+        preserved_mems = {}
+        if memory_value_map is not None:
+            listed_names = {self._mem_varname(mem) for mem in memory_value_map}
+            preserved_mems = {
+                name: dict(contents) if isinstance(contents, dict) else contents
+                for name, contents in self.mems.items()
+                if name not in listed_names
+            }
+
+        effective_register_value_map = (
+            self._initial_register_value_map
+            if register_value_map is None
+            else register_value_map
+        )
+        effective_memory_value_map = (
+            self._initial_memory_value_map
+            if memory_value_map is None
+            else memory_value_map
+        )
+
+        self.regs = {}
+        self.mems = {}
+        if hasattr(self, "context"):
+            del self.context
+        if self.tracer is not None:
+            self.tracer._clear()
+        self._initialize_state(effective_register_value_map, effective_memory_value_map)
+        self.mems.update(preserved_mems)
+
+        # The restarted state is the new initial state.
+        self._initial_register_value_map = dict(effective_register_value_map)
+        if memory_value_map is None:
+            self._initial_memory_value_map = {
+                mem: dict(mem_map)
+                for mem, mem_map in effective_memory_value_map.items()
+            }
+        else:
+            self._initial_memory_value_map = {}
+            for mem_net in self.block.logic_subset("m@"):
+                mem = mem_net.op_param[1]
+                if not isinstance(mem, RomBlock):
+                    contents = self.mems.get(self._mem_varname(mem), {})
+                    self._initial_memory_value_map[mem] = dict(contents)
+
+    def _initialize_state(self, register_value_map, memory_value_map):
+        """Reset register and memory state, without regenerating simulation code."""
         # set registers to their values
         reg_set = self.block.wirevector_subset(Register)
         for r in reg_set:
@@ -784,15 +943,25 @@ class FastSimulation:
 
         self._initialize_mems(memory_value_map)
 
-        s = self._compiled()
-        if self.code_file is not None:
-            with open(self.code_file, "w") as file:
-                file.write(s)
-
         if self.tracer is not None:
             self.tracer._set_initial_values(
                 self.default_value, register_value_map, memory_value_map
             )
+
+    def _initialize(self, register_value_map=None, memory_value_map=None):
+        if memory_value_map is None:
+            memory_value_map = {}
+        if register_value_map is None:
+            register_value_map = {}
+        for wire in self.block.wirevector_set:
+            self.internal_names.make_valid_string(wire.name)
+
+        self._initialize_state(register_value_map, memory_value_map)
+
+        s = self._compiled()
+        if self.code_file is not None:
+            with open(self.code_file, "w") as file:
+                file.write(s)
 
         context = {}
         logic_creator = compile(s, "<string>", "exec")
@@ -1729,6 +1898,11 @@ class SimulationTrace:
         """Add the ``fastsim`` context to the trace."""
         for wire_name in self.trace:
             self.trace[wire_name].append(fastsim.context[wire_name])
+
+    def _clear(self):
+        """Remove all recorded cycles, as when a simulator is restarted."""
+        for value_list in self.trace.values():
+            value_list.clear()
 
     def print_trace(
         self, file: TextIO | None = None, base: int = 10, compact: bool = False
